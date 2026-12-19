@@ -1,9 +1,9 @@
 // A single self-contained page. Navigating via an old ?v= bookmark also
 // works offline. Audio and notation are versioned separately in IndexedDB.
-const shell='drums-pocket-pages-shell-5d053c2f49672e',home=new URL('./',self.location).href;
+const shell='drums-pocket-pages-shell-d5b943bf687d0e',home=new URL('./',self.location).href;
 self.addEventListener('install',event=>event.waitUntil((async()=>{
- const response=await fetch(new URL('4g.html',home),{cache:'reload'});
- if(!response.ok||!(await response.clone().text()).includes('data-mode="cell-v1"'))throw Error('page not ready');
+ const response=await fetch(new URL('fast.html',home),{cache:'reload'});
+ if(!response.ok||!(await response.clone().text()).includes('data-cache="parallel"'))throw Error('page not ready');
  const cache=await caches.open(shell);
  await cache.put(home,response);
  
@@ -19,7 +19,7 @@ self.addEventListener('fetch',e=>{
  const scope=new URL(home).pathname;
  if(!u.pathname.startsWith(scope))return;
  const rel=u.pathname.slice(scope.length);
- const page=e.request.mode==='navigate'&&['','index.html','mobile.html','4g.html'].includes(rel);
+ const page=e.request.mode==='navigate'&&['','index.html','mobile.html','4g.html','fast.html'].includes(rel);
  if(!page&&!/^(manifest\.webmanifest|icon\.svg|icon-(180|192|512)\.png)$/.test(rel))return;
  e.respondWith((async()=>{
   const cache=await caches.open(shell);
@@ -41,6 +41,26 @@ const shelfName=f=>'drums-pocket-part-'+f.key.split('-').pop();
 const shelf=f=>caches.open(shelfName(f));
 const backupOrigin='https://drums-r7m2.deed.page/';
 const avoidUntil=[0,0];
+// Sample a different needed part, never duplicate a transfer for a speed test.
+// Pages and service workers keep separate, short-lived route measurements.
+const routeStats=[0,1].map(()=>({avg:[0,0],preferred:0,probeAfter:0}));
+function chooseHost(stat,canProbe){
+ const now=Date.now(),p=stat.preferred,other=1-p;
+ if(avoidUntil[p]>now&&avoidUntil[other]<avoidUntil[p])return other;
+ if(canProbe&&stat.avg[p]>900&&stat.probeAfter<now&&avoidUntil[other]<now){
+  stat.probeAfter=now+20000;
+  return other;
+ }
+ return p;
+}
+function recordHost(stat,route,elapsed){
+ stat.avg[route]=stat.avg[route]?stat.avg[route]*0.65+elapsed*0.35:elapsed;
+ const p=stat.preferred;
+ if(route!==p&&(avoidUntil[p]>Date.now()||stat.avg[p]>stat.avg[route]*1.3)){
+  stat.preferred=route;
+  stat.probeAfter=Date.now()+20000;
+ }
+}
 async function matches(bytes,expected){
  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
  return Array.from(hash.slice(0,8),v=>v.toString(16).padStart(2,'0')).join('')===expected;
@@ -48,11 +68,12 @@ async function matches(bytes,expected){
 async function fetchAsset(f,offset=0,end=f.size){
  const audio=!!audioChecks[f.path],length=end-offset;
  const check=audio?audioChecks[f.path][offset/blockSize]:f.key.split('-').pop();
- const first=avoidUntil[0]>Date.now()&&avoidUntil[1]<avoidUntil[0]?1:0;
+ const stat=routeStats[audio?1:0],sample=audio?length===blockSize:length>=24576;
+ const first=chooseHost(stat,sample&&(!audio||offset>0));
  let error;
  for(let n=0;n<4;n++){
   if(n>=2)await new Promise(r=>setTimeout(r,n===2?700:1700));
-  const route=(first+n)%2;
+  const route=(first+n)%2,began=performance.now();
   const url=new URL(f.path,route?backupOrigin:self.location.href);
   if(n>=2)url.searchParams.set('retry',String(n));
   const ctrl=new AbortController();
@@ -83,6 +104,7 @@ async function fetchAsset(f,offset=0,end=f.size){
    }else bytes=await res.arrayBuffer();
    if(bytes.byteLength!==length||!await matches(bytes,check))throw Error('checksum');
    avoidUntil[route]=0;
+   if(sample)recordHost(stat,route,performance.now()-began);
    return bytes;
   }catch(e){
    error=e;ctrl.abort();

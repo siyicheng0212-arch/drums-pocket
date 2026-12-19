@@ -147,7 +147,7 @@ nav button:focus-visible,button:focus-visible{outline:3px solid #fdac72;outline-
 <div id="extras" class="row" hidden><label><input id="hands" type="checkbox" checked>双手</label><label><input id="kick" type="checkbox" checked>底鼓</label><label id="pedal"><input id="foot" type="checkbox" checked>脚踩镲</label><label>谱面提前 <input aria-label="谱面提前秒数" id="offset" type="number" value="0" step="0.01" min="-5" max="5"> 秒</label><button id="reset">重置</button><label><input id="follow" type="checkbox">自动下一首</label><div id="phoneMix"><label>原曲音量<input aria-label="手机原曲音量" type="range" id="pOrig" min="0" max="100" value="88"></label><label>鼓声音量<input aria-label="手机鼓声音量" type="range" id="pKit" min="0" max="125" value="90"></label></div></div></div>
 <div class="legend"><span><span id="position"></span><span class="dots"><i></i><i></i><i></i><i></i></span></span><span id="cue"></span><button id="openReader" aria-haspopup="dialog" aria-label="放大鼓谱"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M2 8V2h6m4 0h6v6m0 4v6h-6m-4 0H2v-6"/></svg>放大</button></div>
 <button id="sheetLoad" style="width:94%;margin:10px 3%;min-height:60px" disabled>正在加载鼓谱</button><div class="sheet"><figure class="staff"><img alt="当前鼓谱"><div id="marker"></div><div id="needle"></div></figure><figure class="staff next"><img alt="下一行鼓谱"></figure></div>
-<div id="transfer" data-mode="cell-v1" hidden><span></span><button type="button" hidden id="retrySong">续传本首</button></div><div id="status" role="status"></div></article>
+<div id="transfer" data-mode="cell-v1" data-cache="parallel" hidden><span></span><button type="button" hidden id="retrySong">续传本首</button></div><div id="status" role="status"></div></article>
 <footer><span id="note"></span><a id="source" target="_blank" rel="noreferrer" hidden>原曲来源</a></footer>
 <audio id="audio" preload="auto" playsinline></audio></main><dialog id="reader" aria-labelledby="readerTitle">
   <div class="readerTop">
@@ -310,6 +310,26 @@ const shelfName=f=>'drums-pocket-part-'+f.key.split('-').pop();
 const shelf=f=>caches.open(shelfName(f));
 const backupOrigin='https://drums-r7m2.deed.page/';
 const avoidUntil=[0,0];
+// Sample a different needed part, never duplicate a transfer for a speed test.
+// Pages and service workers keep separate, short-lived route measurements.
+const routeStats=[0,1].map(()=>({avg:[0,0],preferred:0,probeAfter:0}));
+function chooseHost(stat,canProbe){
+ const now=Date.now(),p=stat.preferred,other=1-p;
+ if(avoidUntil[p]>now&&avoidUntil[other]<avoidUntil[p])return other;
+ if(canProbe&&stat.avg[p]>900&&stat.probeAfter<now&&avoidUntil[other]<now){
+  stat.probeAfter=now+20000;
+  return other;
+ }
+ return p;
+}
+function recordHost(stat,route,elapsed){
+ stat.avg[route]=stat.avg[route]?stat.avg[route]*0.65+elapsed*0.35:elapsed;
+ const p=stat.preferred;
+ if(route!==p&&(avoidUntil[p]>Date.now()||stat.avg[p]>stat.avg[route]*1.3)){
+  stat.preferred=route;
+  stat.probeAfter=Date.now()+20000;
+ }
+}
 async function matches(bytes,expected){
  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
  return Array.from(hash.slice(0,8),v=>v.toString(16).padStart(2,'0')).join('')===expected;
@@ -317,11 +337,12 @@ async function matches(bytes,expected){
 async function fetchAsset(f,offset=0,end=f.size){
  const audio=!!audioChecks[f.path],length=end-offset;
  const check=audio?audioChecks[f.path][offset/blockSize]:f.key.split('-').pop();
- const first=avoidUntil[0]>Date.now()&&avoidUntil[1]<avoidUntil[0]?1:0;
+ const stat=routeStats[audio?1:0],sample=audio?length===blockSize:length>=24576;
+ const first=chooseHost(stat,sample&&(!audio||offset>0));
  let error;
  for(let n=0;n<4;n++){
   if(n>=2)await new Promise(r=>setTimeout(r,n===2?700:1700));
-  const route=(first+n)%2;
+  const route=(first+n)%2,began=performance.now();
   const url=new URL(f.path,route?backupOrigin:self.location.href);
   if(n>=2)url.searchParams.set('retry',String(n));
   const ctrl=new AbortController();
@@ -352,6 +373,7 @@ async function fetchAsset(f,offset=0,end=f.size){
    }else bytes=await res.arrayBuffer();
    if(bytes.byteLength!==length||!await matches(bytes,check))throw Error('checksum');
    avoidUntil[route]=0;
+   if(sample)recordHost(stat,route,performance.now()-began);
    return bytes;
   }catch(e){
    error=e;ctrl.abort();
@@ -393,6 +415,8 @@ function audioBlock(f,lo){
 for(const s of book)s.files=[s.audio,...s.versions.flatMap(v=>v.rows)];
 const saved=new Map(), inflight=new Map(), localURLs=new Map(), failures=new Set();
 const onDisk=new Set();
+const allAssets=book.flatMap(s=>s.files);
+const totalBytes=allAssets.reduce((sum,f)=>sum+f.size,0);
 let batch=false, storageOK=true, shellOK=false;
 const fromStore=async (key,bytes)=>{
  const db=await library;
@@ -447,6 +471,10 @@ function refreshCache(){
  $('cacheState').textContent=done(song)?(shellOK?'可离线播放':'本首已缓存'):
    currentFailure?'缓存未完成':progress>=1&&!storageOK?'仅本次可用':
    (storageOK?'缓存 ':'加载 ')+Math.floor(100*progress)+'%';
+ if(batch&&storageOK&&count<book.length){
+  const received=allAssets.reduce((sum,f)=>sum+(onDisk.has(f.key)?f.size:(f.loaded||0)),0);
+  $('cacheState').textContent=navigator.onLine===false?'等待联网':'总进度 '+Math.min(99,Math.floor(received*100/totalBytes))+'%';
+ }
  btn.disabled=batch||count===book.length||!storageOK;
  btn.textContent=!storageOK?'无法存储':count===book.length?'已缓存 4/4':batch?'缓存中 '+count+'/4':failures.size?'重试缓存':'缓存全部';
  btn.title='保存四首原曲和鼓谱，共约 25 MB';
@@ -473,24 +501,37 @@ async function prepare(s,f){
   if(f===s.audio){
    s.cold=true;
    if(song===s&&queued&&navigator.serviceWorker?.controller)useRemoteAudio();
+   // Get the MP4 header first. Subsequent parts can finish in any order.
    const full=new Uint8Array(f.size);
-   for(let i=0;i<f.size;){
-    if(s!==song&&!batch)return;
+   let cursor=0,received=0,problem=null;
+   async function partAt(i){
     const hi=blockEnd(i,f.size);
     let part;
     if(readyTransferWorker&&readyTransferWorker===navigator.serviceWorker?.controller){
      const r=await fetch(f.path+'?listen=save',{headers:{Range:'bytes='+i+'-'+(hi-1)},cache:'no-store'});
      if(!r.ok)throw Error('audio unavailable');
      part=await r.arrayBuffer();
-     if(part.byteLength!==hi-i)throw Error('truncated audio');
     }else part=await audioBlock(f,i);
-    full.set(new Uint8Array(part),i);i=hi;f.loaded=i;
-    {
-     if(s===song&&loadingFile&&navigator.serviceWorker?.controller)useRemoteAudio();
-     refreshCache();
+    if(part.byteLength!==hi-i)throw Error('truncated audio');
+    full.set(new Uint8Array(part),i);
+    received+=part.byteLength;
+    f.loaded=received;
+    if(s===song&&loadingFile&&navigator.onLine!==false&&navigator.serviceWorker?.controller)useRemoteAudio();
+    refreshCache();
+   }
+   async function nextParts(){
+    while(!problem&&cursor<f.size&&(s===song||batch)){
+     const i=cursor;cursor=blockEnd(i,f.size);
+     try{await partAt(i)}catch(e){problem=e}
     }
    }
+   await partAt(0);
+   cursor=blockEnd(0,f.size);
+   await Promise.all(Array.from({length:3},nextParts));
+   if(problem)throw problem;
+   if(received!==f.size)return; // Changed tracks, keep the verified pieces.
    bytes=full.buffer;
+
   }else{
    bytes=await fetchAsset(f);
   }
@@ -512,7 +553,7 @@ function ensure(s,f){
   const task=prepare(s,f).catch(()=>{
    failures.add(f.key);
    if(s!==song)return;
-   if(f===s.audio)useRemoteAudio();
+   if(f===s.audio){if(queued&&navigator.onLine!==false)useRemoteAudio()}
    else{ri=-1;renderedScore=null;show()}
   }).finally(()=>{inflight.delete(f.key);refreshCache()});
   inflight.set(f.key,task);
@@ -526,7 +567,7 @@ async function prepareSong(s){
  }
  const audioTask=ensure(s,s.audio);
  refreshCache();
- await Promise.all([audioTask,...Array.from({length:2},worker)]);planRecovery();
+ await Promise.all([audioTask,...Array.from({length:3},worker)]);planRecovery();
 }
 function placeImage(img,r){
  img.dataset.row=r.img;
@@ -555,7 +596,7 @@ function planRecovery(){
 }
 async function cacheBook(){
  if(batch)return;
- batch=true;clearTimeout(retryTimer);
+ batch=true;clearTimeout(retryTimer);refreshCache();
  try{
   for(const s of [song,...book.filter(s=>s!==song)]){
    if(navigator.onLine===false)break;
@@ -602,7 +643,7 @@ function transport(){
  $('picon').setAttribute('href',a.paused||downloadError?'#startIcon':'#stopIcon');
 }
 function mediaError(){
- if(!song.audioURL&&a.src.includes('?listen=play')){
+ if(!a.paused&&navigator.onLine!==false&&!song.audioURL&&a.src.includes('?listen=play')){
   pendingSeek=pendingSeek??a.currentTime;queued=!a.paused;
   connectAudio(song.audio.path);return;
  }
